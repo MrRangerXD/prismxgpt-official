@@ -1,13 +1,8 @@
 import { useEffect, useState } from "react";
 import { supabase } from "@/integrations/supabase/client";
+import type { ConfiguredPaymentMethod } from "@/lib/payments/methods";
 
-export type PaymentMethod = {
-  id: string;
-  label: string;
-  type: "url" | "qr" | "upi" | "crypto" | "text";
-  value: string;
-  instructions?: string;
-};
+export type PaymentMethod = ConfiguredPaymentMethod;
 
 export type PlanRow = {
   id: string;

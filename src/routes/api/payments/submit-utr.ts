@@ -43,12 +43,25 @@ export const Route = createFileRoute("/api/payments/submit-utr")({
           .from("payment_orders")
           .update({ utr, status: "review" })
           .eq("id", order.id)
-          .eq("status", "pending");
+          .eq("status", "pending")
+          .select("id")
+          .maybeSingle();
 
         if (error) {
           if (error.code === "23505") return new Response("That UTR was already used.", { status: 409 });
           console.error("[payments/submit-utr] update failed", error);
           return new Response("Couldn't submit the UTR.", { status: 500 });
+        }
+
+        if (!error) {
+          const { data: current } = await paymentsAdmin
+            .from("payment_orders")
+            .select("status")
+            .eq("id", order.id)
+            .maybeSingle();
+          if (current?.status !== "review") {
+            return new Response("This order was already updated.", { status: 409 });
+          }
         }
 
         return Response.json({ ok: true });

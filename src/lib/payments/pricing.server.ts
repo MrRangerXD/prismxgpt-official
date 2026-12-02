@@ -83,7 +83,14 @@ export async function expectedAtomic(planId: string, cfg: AssetCfg): Promise<str
 export function qrPayload(orderId: string, cfg: AssetCfg, atomic: string): string {
   if (cfg.chain === "upi") {
     const amount = (Number(atomic) / 100).toFixed(2);
-    return `upi://pay?pa=${process.env.UPI_VPA}&pn=PrismXGPT&am=${amount}&cu=INR&tn=${orderId}`;
+    const params = new URLSearchParams({
+      pa: cfg.address ?? "",
+      pn: "PrismXGPT",
+      am: amount,
+      cu: "INR",
+      tn: orderId,
+    });
+    return `upi://pay?${params.toString()}`;
   }
   if (cfg.chain === "utxo") {
     return `litecoin:${cfg.address}?amount=${(Number(atomic) / 1e8).toFixed(8)}`;

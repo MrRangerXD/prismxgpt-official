@@ -32,7 +32,7 @@ export const Route = createFileRoute("/api/payments/open")({
           order: {
             orderId: data.id,
             asset: data.asset,
-            address: cfg.address ?? null,
+            address: data.address,
             contract: cfg.contract ?? null,
             expectedAtomic: data.expected_atomic,
             decimals: cfg.decimals,
@@ -41,7 +41,8 @@ export const Route = createFileRoute("/api/payments/open")({
             confirmations: cfg.confirmations,
             expiresAt: data.expires_at,
             status: data.status,
-            qrPayload: qrPayload(data.id, cfg, data.expected_atomic),
+            qrImage: null,
+            qrPayload: qrPayload(data.id, { ...cfg, address: data.address ?? "" }, data.expected_atomic),
           },
         });
       },

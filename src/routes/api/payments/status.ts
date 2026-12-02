@@ -24,10 +24,24 @@ export const Route = createFileRoute("/api/payments/status")({
           .maybeSingle();
 
         if (!data) return new Response("Not found.", { status: 404 });
+        let status = data.status;
+        if (
+          Date.parse(data.expires_at) <= Date.now() &&
+          ["pending", "seen", "confirming"].includes(status)
+        ) {
+          const { data: expired } = await paymentsAdmin
+            .from("payment_orders")
+            .update({ status: "expired" })
+            .eq("id", data.id)
+            .in("status", ["pending", "seen", "confirming"])
+            .select("status")
+            .maybeSingle();
+          status = expired?.status ?? status;
+        }
         const cfg = ASSETS[data.asset as string];
 
         return Response.json({
-          status: data.status,
+          status,
           confirmations: data.confirmations,
           required: cfg?.confirmations ?? 0,
           planId: data.plan_id,

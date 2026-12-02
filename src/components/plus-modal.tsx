@@ -14,6 +14,12 @@ import {
 import { toast } from "sonner";
 import { useProfile } from "@/hooks/use-profile";
 import { usePlans, type PaymentMethod, type PlanRow } from "@/hooks/use-plans";
+import { apiFetch } from "@/lib/api-fetch";
+import {
+  PAYMENT_ASSET_LABELS,
+  resolvePaymentAsset,
+  type PaymentAsset,
+} from "@/lib/payments/methods";
 
 export function PlusModal({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { isPremium, isPro, isAdmin, planExpiresAt, refresh } = useProfile();
@@ -171,20 +177,6 @@ export function PlusModal({ open, onClose }: { open: boolean; onClose: () => voi
   );
 }
 
-/** Maps an admin-authored payment method to a checkout asset id. */
-function assetFor(m: PaymentMethod): string | null {
-  if (m.type === "upi") return "upi";
-  if (m.type !== "crypto") return null;
-  const hay = `${m.label} ${m.value}`.toLowerCase();
-  if (hay.includes("usdt")) {
-    return hay.includes("spl") || hay.includes("sol") ? "usdt_spl" : "usdt_trc20";
-  }
-  if (hay.includes("ltc") || hay.includes("litecoin")) return "ltc";
-  if (hay.includes("trx") || hay.includes("tron")) return "trx";
-  if (hay.includes("sol")) return "sol";
-  return null;
-}
-
 const human = (atomic: string, decimals: number) =>
   (Number(atomic) / 10 ** decimals).toFixed(decimals).replace(/0+$/, "").replace(/\.$/, "");
 
@@ -235,16 +227,17 @@ function PaymentPicker({
   const [utr, setUtr] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [manualMethod, setManualMethod] = useState<PaymentMethod | null>(null);
   const paidRef = useRef(false);
 
   const isUpi = order?.asset === "upi";
 
   const start = useCallback(
-    async (asset: string) => {
+    async (asset: PaymentAsset) => {
       setBusy(asset);
       setError(null);
       try {
-        const res = await fetch("/api/payments/create", {
+        const res = await apiFetch("/api/payments/create", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ planId: plan.id, asset }),
@@ -268,7 +261,7 @@ function PaymentPicker({
   useEffect(() => {
     let dead = false;
     void (async () => {
-      const res = await fetch("/api/payments/open");
+      const res = await apiFetch("/api/payments/open");
       if (!res.ok) return;
       const { order: found } = (await res.json()) as { order: Order | null };
       if (dead || !found) return;
@@ -301,7 +294,7 @@ function PaymentPicker({
   useEffect(() => {
     if (!order) return;
     const poll = setInterval(async () => {
-      const res = await fetch(`/api/payments/status?id=${order.orderId}`);
+      const res = await apiFetch(`/api/payments/status?id=${order.orderId}`);
       if (!res.ok) return;
       const s = (await res.json()) as { status: string; confirmations: number; required: number };
       setStatus(s.status);
@@ -313,12 +306,15 @@ function PaymentPicker({
         onPaid();
       }
     }, 5000);
-    const nudge = setInterval(() => {
-      void fetch("/api/payments/verify", { method: "POST" });
-    }, 60000);
+    const nudge =
+      order.asset === "upi"
+        ? null
+        : setInterval(() => {
+            void apiFetch("/api/payments/verify", { method: "POST" });
+          }, 60000);
     return () => {
       clearInterval(poll);
-      clearInterval(nudge);
+      if (nudge) clearInterval(nudge);
     };
   }, [order, onPaid]);
 
@@ -327,7 +323,7 @@ function PaymentPicker({
     setBusy("utr");
     setError(null);
     try {
-      const res = await fetch("/api/payments/submit-utr", {
+      const res = await apiFetch("/api/payments/submit-utr", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ orderId: order.orderId, utr }),
@@ -377,12 +373,44 @@ function PaymentPicker({
           </p>
         )}
 
-        {!order ? (
+        {!order && manualMethod ? (
+          <div className="space-y-4 p-6">
+            <button
+              onClick={() => setManualMethod(null)}
+              className="text-sm font-medium text-brand hover:underline"
+            >
+              Back to payment methods
+            </button>
+            <h4 className="text-base font-semibold">{manualMethod.label}</h4>
+            {manualMethod.type === "qr" && manualMethod.value && (
+              <img
+                src={manualMethod.value}
+                alt={`${manualMethod.label} payment QR`}
+                className="mx-auto max-h-56 rounded-xl bg-background p-2"
+              />
+            )}
+            {manualMethod.type === "text" && manualMethod.value && (
+              <p className="whitespace-pre-wrap break-words rounded-xl border border-border bg-background p-4 text-sm">
+                {manualMethod.value}
+              </p>
+            )}
+            {manualMethod.instructions && (
+              <p className="whitespace-pre-wrap text-sm text-muted-foreground">
+                {manualMethod.instructions}
+              </p>
+            )}
+            <p className="rounded-lg bg-muted px-3 py-2 text-xs text-muted-foreground">
+              This method does not create a verified order or activate your plan. Use UPI and submit
+              its UTR for administrator review, or choose a supported crypto method for automatic
+              verification.
+            </p>
+          </div>
+        ) : !order ? (
           <div className="p-6">
             <p className="mb-4 text-xs text-muted-foreground">Choose a payment method</p>
             <div className="space-y-2">
               {plan.payment_methods.map((m) => {
-                const asset = assetFor(m);
+                const asset = resolvePaymentAsset(m);
                 const external = m.type === "url" || m.type === "qr" || m.type === "text";
                 return (
                   <button
@@ -391,7 +419,11 @@ function PaymentPicker({
                     onClick={() => {
                       if (m.type === "url") {
                         window.open(m.value, "_blank", "noopener");
-                        onClose();
+                        toast.info("External checkout does not automatically activate your plan.");
+                        return;
+                      }
+                      if (m.type === "qr" || m.type === "text") {
+                        setManualMethod(m);
                         return;
                       }
                       if (asset) void start(asset);
@@ -420,14 +452,16 @@ function PaymentPicker({
                           {m.type === "url"
                             ? "Opens external checkout"
                             : m.type === "upi"
-                              ? "Pay via UPI, then enter UTR"
+                              ? "Pay via UPI, then submit your UTR for admin review"
                               : m.type === "crypto"
                                 ? asset
-                                  ? "Auto-verified on-chain"
-                                  : "Add the coin symbol to the label"
+                                  ? `Auto-verified · ${PAYMENT_ASSET_LABELS[asset]}`
+                                  : "Choose a supported coin and network in admin settings"
                                 : m.type === "qr"
-                                  ? "QR image only — no auto-verify"
-                                  : "Bank / manual instructions"}
+                                  ? "Manual instructions only · no automatic plan activation"
+                                  : m.type === "text"
+                                    ? "Manual instructions only · no automatic plan activation"
+                                    : "External checkout · no automatic plan activation"}
                         </div>
                       </div>
                     </div>
@@ -460,8 +494,8 @@ function PaymentPicker({
               {order.address && (
                 <button
                   onClick={() => {
-                    void navigator.clipboard.writeText(order.address!);
-                    toast.success("Copied");
+                    if (!order.address) return;
+                    void navigator.clipboard.writeText(order.address).then(() => toast.success("Copied"));
                   }}
                   className="mt-2 flex w-full items-center gap-2 break-all rounded-lg bg-accent/60 px-2 py-1 text-left font-mono text-xs hover:bg-accent"
                 >

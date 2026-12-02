@@ -3,7 +3,9 @@ import { requireApiAuth } from "@/lib/api-auth.server";
 import { supabaseAdmin } from "@/integrations/supabase/client.server";
 import { ASSETS } from "@/lib/payments/assets";
 import { expectedAtomic, qrPayload } from "@/lib/payments/pricing.server";
-import { asPaymentClient, type PaymentAsset } from "@/lib/payments/database-types";
+import { asPaymentClient } from "@/lib/payments/database-types";
+import { methodForAsset, PAYMENT_ASSETS, type PaymentAsset } from "@/lib/payments/methods";
+import { z } from "zod";
 
 const paymentsAdmin = asPaymentClient(supabaseAdmin);
 
@@ -12,11 +14,10 @@ const MAX_PER_HOUR = 20;
 
 type Method = { type?: string; value?: string; label?: string };
 
-const PAYMENT_ASSETS: PaymentAsset[] = ["upi", "ltc", "sol", "trx", "usdt_trc20", "usdt_spl"];
-
-function isAssetKey(asset: string): asset is PaymentAsset {
-  return PAYMENT_ASSETS.includes(asset as PaymentAsset) && Object.hasOwn(ASSETS, asset);
-}
+const createOrderSchema = z.object({
+  planId: z.string().trim().min(1).max(100),
+  asset: z.enum(PAYMENT_ASSETS),
+});
 
 export const Route = createFileRoute("/api/payments/create")({
   server: {
@@ -25,17 +26,13 @@ export const Route = createFileRoute("/api/payments/create")({
         const auth = await requireApiAuth(request);
         if (!auth.ok) return new Response("Sign in again.", { status: 401 });
 
-        let body: { planId?: string; asset?: string };
+        let body: z.infer<typeof createOrderSchema>;
         try {
-          body = (await request.json()) as typeof body;
+          body = createOrderSchema.parse(await request.json());
         } catch {
-          return new Response("Bad request.", { status: 400 });
+          return new Response("Choose a valid plan and supported payment method.", { status: 400 });
         }
-
-        const asset = body.asset;
-        if (!asset || !isAssetKey(asset) || !body.planId) {
-          return new Response("Unknown asset or plan.", { status: 400 });
-        }
+        const { asset } = body;
         const cfg = ASSETS[asset];
 
         const open = await paymentsAdmin
@@ -70,24 +67,15 @@ export const Route = createFileRoute("/api/payments/create")({
         const methods = Array.isArray(planRow?.payment_methods)
           ? (planRow.payment_methods as Method[])
           : [];
-        const qrImage = methods.find((m) => m.type === "qr" && m.value)?.value ?? null;
-
-        let payTo: string | null = null;
-        if (cfg.chain === "upi") {
-          payTo =
-            methods.find((m) => m.type === "upi" && m.value)?.value ?? process.env.UPI_VPA ?? null;
-        } else {
-          const sym = cfg.symbol.toLowerCase();
-          payTo =
-            methods.find(
-              (m) =>
-                m.type === "crypto" &&
-                m.value &&
-                `${m.label ?? ""} ${m.value}`.toLowerCase().includes(sym),
-            )?.value ??
-            cfg.address ??
-            null;
-        }
+        const environmentAddresses: Partial<Record<PaymentAsset, string>> = {
+          upi: process.env.UPI_VPA,
+          ltc: process.env.LTC_ADDRESS,
+          sol: process.env.SOL_ADDRESS,
+          trx: process.env.TRX_ADDRESS,
+          usdt_trc20: process.env.TRX_ADDRESS,
+          usdt_spl: process.env.SOL_ADDRESS,
+        };
+        const payTo = methodForAsset(methods, asset)?.value ?? environmentAddresses[asset] ?? null;
         if (!payTo) {
           return new Response(`${cfg.label} isn't configured for this plan.`, { status: 503 });
         }
@@ -128,7 +116,7 @@ export const Route = createFileRoute("/api/payments/create")({
           network: cfg.network,
           confirmations: cfg.confirmations,
           expiresAt: data.expires_at,
-          qrImage,
+          qrImage: null,
           qrPayload: qrPayload(data.id, { ...cfg, address: payTo }, atomic),
         });
       },

@@ -4,6 +4,14 @@ import { useEffect, useMemo, useState, useCallback } from "react";
 import { supabase } from "@/integrations/supabase/client";
 import { invalidatePlans } from "@/hooks/use-plans";
 import { useProfile } from "@/hooks/use-profile";
+import { apiFetch } from "@/lib/api-fetch";
+import {
+  PAYMENT_ASSET_LABELS,
+  PAYMENT_ASSETS,
+  resolvePaymentAsset,
+  type ConfiguredPaymentMethod,
+  type PaymentAsset,
+} from "@/lib/payments/methods";
 import { toast } from "sonner";
 import {
   ArrowLeft,
@@ -127,13 +135,7 @@ function AdminLoginGate({ onUnlock }: { onUnlock: () => void }) {
 
 type Features = { imageGeneration: boolean; deepResearch: boolean; webSearch: boolean };
 type Announcement = { message: string; enabled: boolean };
-type PaymentMethod = {
-  id: string;
-  label: string;
-  type: "url" | "qr" | "upi" | "crypto" | "text";
-  value: string;
-  instructions?: string;
-};
+type PaymentMethod = ConfiguredPaymentMethod;
 type PlanSetting = {
   id: string;
   name: string;
@@ -171,6 +173,9 @@ function AdminPage() {
       created_at: string;
     }>
   >([]);
+  const [ordersLoading, setOrdersLoading] = useState(false);
+  const [ordersError, setOrdersError] = useState<string | null>(null);
+  const [orderActionId, setOrderActionId] = useState<string | null>(null);
   const [features, setFeatures] = useState<Features>(DEFAULT_FEATURES);
   const [homepageAnnouncement, setHomepageAnnouncement] =
     useState<Announcement>(DEFAULT_ANNOUNCEMENT);
@@ -184,19 +189,38 @@ function AdminPage() {
   const [planFilter, setPlanFilter] = useState<"all" | "free" | "premium" | "pro" | "admin">("all");
 
   const loadOrders = async () => {
-    const res = await fetch("/api/admin/payments/decide?status=review");
-    if (!res.ok) return;
-    setOrders(((await res.json()) as { orders: typeof orders }).orders);
+    setOrdersLoading(true);
+    setOrdersError(null);
+    try {
+      const res = await apiFetch("/api/admin/payments/decide?status=review");
+      if (!res.ok) throw new Error(await res.text());
+      const result = (await res.json()) as { orders?: typeof orders };
+      setOrders(result.orders ?? []);
+    } catch (e) {
+      const message = e instanceof Error ? e.message : "Unable to load payment reviews.";
+      setOrdersError(message);
+      toast.error(message);
+    } finally {
+      setOrdersLoading(false);
+    }
   };
 
   const decideOrder = async (id: string, approve: boolean) => {
-    await fetch("/api/admin/payments/decide", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ orderId: id, approve }),
-    });
-    void loadOrders();
-    toast.success(approve ? "Approved" : "Rejected");
+    setOrderActionId(id);
+    try {
+      const res = await apiFetch("/api/admin/payments/decide", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ orderId: id, approve }),
+      });
+      if (!res.ok) throw new Error(await res.text());
+      toast.success(approve ? "Payment approved and plan activated" : "Payment rejected");
+      await loadOrders();
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Unable to update this payment.");
+    } finally {
+      setOrderActionId(null);
+    }
   };
 
   const load = useCallback(async () => {
@@ -361,6 +385,13 @@ function AdminPage() {
   };
 
   const savePlan = async (plan: PlanSetting) => {
+    const unmappedCrypto = plan.payment_methods.some(
+      (method) => method.type === "crypto" && !resolvePaymentAsset(method),
+    );
+    if (unmappedCrypto) {
+      toast.error("Choose a supported coin and network for each crypto payment method.");
+      return;
+    }
     setSavingKey(`plan:${plan.id}`);
     const { error } = await supabase
       .from("plan_settings" as never)
@@ -907,7 +938,7 @@ function AdminPage() {
                   <div>
                     <h2 className="text-base font-semibold">Pending payments</h2>
                     <p className="text-xs text-muted-foreground">
-                      Check the UTR against your bank statement before approving.
+                      UPI orders need a bank-statement UTR check. Supported crypto orders are verified automatically.
                     </p>
                   </div>
                   <button
@@ -917,7 +948,15 @@ function AdminPage() {
                     Refresh
                   </button>
                 </div>
-                {orders.length === 0 ? (
+                  {ordersLoading ? (
+                    <p className="rounded-2xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
+                      Loading payment reviews…
+                    </p>
+                  ) : ordersError ? (
+                    <div className="rounded-2xl border border-destructive/40 p-5 text-sm text-destructive">
+                      {ordersError}
+                    </div>
+                  ) : orders.length === 0 ? (
                   <p className="rounded-2xl border border-dashed border-border p-8 text-center text-sm text-muted-foreground">
                     Nothing awaiting review.
                   </p>
@@ -930,7 +969,7 @@ function AdminPage() {
                             {o.email ?? o.display_name ?? o.id}
                           </div>
                           <div className="text-xs text-muted-foreground">
-                            {o.plan_id} · {o.asset} · {o.expected_atomic}
+                            {o.plan_id} · {PAYMENT_ASSET_LABELS[o.asset as PaymentAsset] ?? o.asset} · {o.expected_atomic}
                             {o.utr ? ` · UTR ${o.utr}` : ""}
                           </div>
                           <div className="text-xs text-muted-foreground">
@@ -938,14 +977,16 @@ function AdminPage() {
                           </div>
                         </div>
                         <button
+                          disabled={orderActionId === o.id}
                           onClick={() => void decideOrder(o.id, true)}
-                          className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white"
+                          className="rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white disabled:opacity-50"
                         >
-                          Approve
+                          {orderActionId === o.id ? "Saving…" : "Approve"}
                         </button>
                         <button
+                          disabled={orderActionId === o.id}
                           onClick={() => void decideOrder(o.id, false)}
-                          className="rounded-lg border border-border px-3 py-1.5 text-xs"
+                          className="rounded-lg border border-border px-3 py-1.5 text-xs disabled:opacity-50"
                         >
                           Reject
                         </button>
@@ -1825,6 +1866,27 @@ function PaymentMethodsEditor({
               Remove
             </button>
           </div>
+          {m.type === "crypto" && (
+            <label className="mb-2 block text-xs font-medium text-muted-foreground">
+              Coin and network
+              <select
+                value={m.asset ?? ""}
+                onChange={(e) =>
+                  update(idx, {
+                    asset: e.target.value ? (e.target.value as PaymentAsset) : undefined,
+                  })
+                }
+                className="mt-1 w-full rounded-lg border border-border bg-background px-2 py-1.5 text-sm text-foreground outline-none"
+              >
+                <option value="">Select a supported coin and network</option>
+                {PAYMENT_ASSETS.filter((asset) => asset !== "upi").map((asset) => (
+                  <option key={asset} value={asset}>
+                    {PAYMENT_ASSET_LABELS[asset]}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
           <input
             value={m.value}
             onChange={(e) => update(idx, { value: e.target.value })}
@@ -1832,7 +1894,7 @@ function PaymentMethodsEditor({
               m.type === "url"
                 ? "https://buy.stripe.com/..."
                 : m.type === "qr"
-                  ? "https://.../qr.png"
+                  ? "https://.../payment-qr.png"
                   : m.type === "upi"
                     ? "yourname@bank"
                     : m.type === "crypto"
@@ -1847,6 +1909,16 @@ function PaymentMethodsEditor({
             placeholder="Extra instructions shown to buyer (optional)"
             className="w-full rounded-lg border border-border bg-background px-2 py-1.5 text-xs outline-none transition focus:border-brand"
           />
+          {m.type === "upi" && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              Buyers submit their 12-digit UTR; an administrator must verify it before access is granted.
+            </p>
+          )}
+          {m.type === "crypto" && (
+            <p className="mt-2 text-xs text-muted-foreground">
+              Buyers receive an order-specific amount and QR code; incoming transfers on the selected network are checked automatically.
+            </p>
+          )}
         </div>
       ))}
       <button
